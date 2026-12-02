@@ -70,8 +70,15 @@ private:
   std::array<rclcpp::Publisher<std_msgs::msg::Float32>::SharedPtr, 4> wheel_speed_pubs_;
   WheelFeedback wheel_feedback_;
 
-  // Battery voltage sensors: 0 drivetrain battery, 1 Pi / arm battery.
-  std::array<rclcpp::Publisher<std_msgs::msg::Float32>::SharedPtr, 2> battery_voltage_pubs_;
+  // Battery (parallel packs) voltage: mean of the 4 ARM_VOLT channels, which
+  // measure the same bus before the arm drivers. No dedicated battery sensors.
+  rclcpp::Publisher<std_msgs::msg::Float32>::SharedPtr battery_voltage_pub_;
+
+  // Arm strain gauges, PIN volts (before the 10k/20k divider is undone):
+  // 0 front arm, 1 rear arm. Mean and std dev over each 100 ms frame.
+  // Converted to kg on the Pi by `roxey weigh` (~/roxey_data/strain_cal.yaml).
+  std::array<rclcpp::Publisher<std_msgs::msg::Float32>::SharedPtr, 2> strain_pin_v_pubs_;
+  std::array<rclcpp::Publisher<std_msgs::msg::Float32>::SharedPtr, 2> strain_pin_sd_pubs_;
 
   // Calibration replies from the Teensy ("CAL_..." and "# CAL ..." lines),
   // republished as-is on /ipex/drivetrain/reply for `roxey cal`.

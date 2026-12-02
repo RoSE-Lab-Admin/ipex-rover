@@ -1,6 +1,7 @@
 #include "ipex_hardware/serial_transport.hpp"
 
 #include <cerrno>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 
@@ -61,10 +62,16 @@ SerialTransport::SerialTransport(
       std::string("/rover/") + wheel_names[i] + "/speed", 10);
   }
 
-  battery_voltage_pubs_[0] = node_->create_publisher<std_msgs::msg::Float32>(
-    "/rover/drive_battery/voltage", 10);
-  battery_voltage_pubs_[1] = node_->create_publisher<std_msgs::msg::Float32>(
-    "/rover/arm_battery/voltage", 10);
+  battery_voltage_pub_ = node_->create_publisher<std_msgs::msg::Float32>(
+    "/rover/battery/voltage", 10);
+
+  const char * strain_arms[2] = {"front_arm", "rear_arm"};
+  for (size_t i = 0; i < 2; ++i) {
+    strain_pin_v_pubs_[i] = node_->create_publisher<std_msgs::msg::Float32>(
+      std::string("/rover/") + strain_arms[i] + "/strain/pin_voltage", 10);
+    strain_pin_sd_pubs_[i] = node_->create_publisher<std_msgs::msg::Float32>(
+      std::string("/rover/") + strain_arms[i] + "/strain/pin_voltage_sd", 10);
+  }
 
   reply_pub_ = node_->create_publisher<std_msgs::msg::String>("/ipex/drivetrain/reply", 10);
 
@@ -264,6 +271,12 @@ void SerialTransport::handle_line(const std::string & line)
         &arm[0], &arm[1], &arm[2], &arm[3]) == 4)
     {
       publish_arm_values(arm_voltage_pubs_, arm);
+
+      // Battery voltage = mean of the arm supply channels (same parallel-pack
+      // bus, measured before the drivers).
+      std_msgs::msg::Float32 msg;
+      msg.data = (arm[0] + arm[1] + arm[2] + arm[3]) / 4.0f;
+      battery_voltage_pub_->publish(msg);
       return;
     }
 
@@ -305,15 +318,23 @@ void SerialTransport::handle_line(const std::string & line)
     }
   }
 
-  // Battery voltages: drivetrain battery, Pi / arm battery.
+  // Arm strain gauges (pin volts): front mean, rear mean, front sd, rear sd.
+  // A "nan" frame (no samples) is dropped.
   {
-    float batt[2] = {0.0f, 0.0f};
+    float strain[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
-    if (std::sscanf(line.c_str(), "BATT %f %f", &batt[0], &batt[1]) == 2) {
+    if (std::sscanf(
+        line.c_str(), "STRAIN %f %f %f %f",
+        &strain[0], &strain[1], &strain[2], &strain[3]) == 4)
+    {
       std_msgs::msg::Float32 msg;
       for (size_t i = 0; i < 2; ++i) {
-        msg.data = batt[i];
-        battery_voltage_pubs_[i]->publish(msg);
+        if (std::isfinite(strain[i]) && std::isfinite(strain[i + 2])) {
+          msg.data = strain[i];
+          strain_pin_v_pubs_[i]->publish(msg);
+          msg.data = strain[i + 2];
+          strain_pin_sd_pubs_[i]->publish(msg);
+        }
       }
       return;
     }

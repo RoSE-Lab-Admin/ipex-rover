@@ -42,10 +42,12 @@ RoboClaw roboclaw2(&Serial3, 10000);
 //   CURR <back_left> <back_right> <front_right> <front_left>
 //   ARM_CURR <rear_drum> <rear_shoulder> <front_drum> <front_shoulder>   (A)
 //   ARM_VOLT <rear_drum> <rear_shoulder> <front_drum> <front_shoulder>   (V)
-//   BATT <drivetrain_battery_V> <pi_arm_battery_V>                       (V)
 //   RC_CURR <back_left> <back_right> <front_right> <front_left>          (A, from RoboClaw)
 //   SPEED <back_left> <back_right> <front_right> <front_left>            (wheel rad/s, RoboClaw encoders)
 //   ENC <back_left> <back_right> <front_right> <front_left>              (wheel rad, RoboClaw encoders)
+//   STRAIN <front_V> <rear_V> <front_sd_V> <rear_sd_V> <n>               (arm strain gauges, PIN volts:
+//                                                                         mean / std dev over the last
+//                                                                         100 ms, n samples per channel)
 //   CAL_CURRENT START / CAL_CURRENT OK SAVED <z0..z3> / CAL_CURRENT REJECTED ...
 //   CAL_ARM_CURRENT START / CAL_ARM_CURRENT OK SAVED <z0..z3> / ... REJECTED ...
 //   CAL_SHOW DRIVE <z0..z3> / CAL_SHOW ARM <z0..z3>
@@ -204,20 +206,41 @@ float arm_current_smoothed[NUM_ARM_CHANNELS] = {0.0f, 0.0f, 0.0f, 0.0f};
 float arm_voltage_smoothed[NUM_ARM_CHANNELS] = {0.0f, 0.0f, 0.0f, 0.0f};
 bool arm_sensors_initialized = false;
 
-// -----------------------------------------------------------------------------
-// BATTERY VOLTAGE SENSORS (same 0-25V module + 5V->3.3V divider as the arm
-// voltage channels), inline on each battery's main leads.
-//   [0] drivetrain battery   [1] Pi / arm battery
-// -----------------------------------------------------------------------------
-constexpr int NUM_BATTERY_CHANNELS = 2;
-const int BATTERY_VOLTAGE_PINS[NUM_BATTERY_CHANNELS] = {24, 25};
+// Battery voltage: no dedicated sensors (pins 24/25 removed 2026-12-02, they
+// were unused). The packs are in parallel and the ARM_VOLT channels measure
+// that bus before the drivers, so the Pi publishes /rover/battery/voltage
+// from ARM_VOLT.
 
-// Measured volts per pin volt. Same sensor + divider as the arm voltage
-// channels (9.10 measured there); VERIFY with a multimeter once wired.
-const float BATTERY_VOLTAGE_DIVIDER_RATIO[NUM_BATTERY_CHANNELS] = {9.10f, 9.10f};
+// -----------------------------------------------------------------------------
+// ARM STRAIN GAUGES (one BF350-3AA gauge + amplifier module per arm)
+//   [0] front arm -> pin 26 (A12)   [1] rear arm -> pin 27 (A13)
+// Pins 14/15 are NOT free: they are Serial3 (front RoboClaw).
+//
+// Module output swings to ~5 V on its 5 V supply (measured 2026-12-02; the
+// listing's 3.5 V is wrong), zero ~2.66 V. It goes through the existing
+// 10k / 20k divider (x0.667): 5 V -> 3.33 V at the pin, at the Teensy's
+// 3.3 V limit. A 15k bottom resistor (x0.60, 3.0 V max) would add margin.
+//
+// The firmware sends PIN volts only. The divider ratio, tare and kg/V slope
+// live on the Pi (~/roxey_data/strain_cal.yaml, `roxey cal strain`), so a
+// recalibration or resistor change never needs a reflash.
+//
+// Sampling is non-blocking: one read per channel every STRAIN_SAMPLE_US from
+// loop(), accumulated into a mean + standard deviation that is sent and reset
+// with each 10 Hz telemetry frame. No reads happen while the telemetry burst
+// runs, so n per frame varies (~50-100).
+// -----------------------------------------------------------------------------
+constexpr int NUM_STRAIN_CHANNELS = 2;
+const int STRAIN_PINS[NUM_STRAIN_CHANNELS] = {26, 27};
+constexpr unsigned long STRAIN_SAMPLE_US = 1000;   // 1 kHz per channel
 
-float battery_voltage_smoothed[NUM_BATTERY_CHANNELS] = {0.0f, 0.0f};
-bool battery_sensors_initialized = false;
+struct StrainWindow {
+  uint32_t n;
+  double sum;
+  double sum_sq;
+};
+StrainWindow strain_window[NUM_STRAIN_CHANNELS];
+unsigned long last_strain_sample_us = 0;
 
 constexpr size_t RX_BUFFER_SIZE = 96;
 char rx_buffer[RX_BUFFER_SIZE];
@@ -552,23 +575,57 @@ void read_and_send_arm_sensors() {
 }
 
 
-// Order: drivetrain battery, Pi / arm battery.
-void read_and_send_battery_voltages() {
-  for (int ch = 0; ch < NUM_BATTERY_CHANNELS; ++ch) {
-    const float volts =
-      read_pin_voltage(BATTERY_VOLTAGE_PINS[ch], ARM_OVERSAMPLE_COUNT) *
-      BATTERY_VOLTAGE_DIVIDER_RATIO[ch];
+// -----------------------------------------------------------------------------
+// ARM STRAIN GAUGES
+// -----------------------------------------------------------------------------
 
-    battery_voltage_smoothed[ch] = battery_sensors_initialized
-      ? ARM_ALPHA * volts + (1.0f - ARM_ALPHA) * battery_voltage_smoothed[ch]
-      : volts;
+// Called every loop(); takes one sample per channel when due, never waits.
+void sample_strain_gauges() {
+  const unsigned long now_us = micros();
+  if (now_us - last_strain_sample_us < STRAIN_SAMPLE_US) {
+    return;
   }
-  battery_sensors_initialized = true;
+  last_strain_sample_us = now_us;
 
-  Serial.print("BATT ");
-  Serial.print(battery_voltage_smoothed[0], 3);
+  for (int ch = 0; ch < NUM_STRAIN_CHANNELS; ++ch) {
+    const double pin_v = (analogRead(STRAIN_PINS[ch]) / ADC_MAX) * ADC_VREF;
+    strain_window[ch].n += 1;
+    strain_window[ch].sum += pin_v;
+    strain_window[ch].sum_sq += pin_v * pin_v;
+  }
+}
+
+
+// Mean and standard deviation (pin volts) since the last frame, then reset.
+void send_strain_gauges() {
+  float mean_v[NUM_STRAIN_CHANNELS];
+  float sd_v[NUM_STRAIN_CHANNELS];
+  uint32_t n = strain_window[0].n;
+
+  for (int ch = 0; ch < NUM_STRAIN_CHANNELS; ++ch) {
+    const StrainWindow &w = strain_window[ch];
+    if (w.n == 0) {
+      mean_v[ch] = NAN;
+      sd_v[ch] = NAN;
+    } else {
+      const double mean = w.sum / w.n;
+      const double var = w.sum_sq / w.n - mean * mean;
+      mean_v[ch] = static_cast<float>(mean);
+      sd_v[ch] = static_cast<float>(var > 0.0 ? sqrt(var) : 0.0);
+    }
+    strain_window[ch] = StrainWindow{0, 0.0, 0.0};
+  }
+
+  Serial.print("STRAIN ");
+  Serial.print(mean_v[0], 4);
   Serial.print(' ');
-  Serial.println(battery_voltage_smoothed[1], 3);
+  Serial.print(mean_v[1], 4);
+  Serial.print(' ');
+  Serial.print(sd_v[0], 4);
+  Serial.print(' ');
+  Serial.print(sd_v[1], 4);
+  Serial.print(' ');
+  Serial.println(n);
 }
 
 
@@ -812,8 +869,9 @@ void setup() {
     pinMode(ARM_VOLTAGE_PINS[ch], INPUT);
   }
 
-  for (int ch = 0; ch < NUM_BATTERY_CHANNELS; ++ch) {
-    pinMode(BATTERY_VOLTAGE_PINS[ch], INPUT);
+  for (int ch = 0; ch < NUM_STRAIN_CHANNELS; ++ch) {
+    pinMode(STRAIN_PINS[ch], INPUT);
+    strain_window[ch] = StrainWindow{0, 0.0, 0.0};
   }
 
   // Match the 10-bit ADC assumption inherited from the current-sensor test code.
@@ -860,6 +918,7 @@ void setup() {
 
 void loop() {
   process_usb_serial();
+  sample_strain_gauges();
 
   if (millis() - last_telemetry_time >= TELEMETRY_INTERVAL_MS) {
     last_telemetry_time = millis();
@@ -868,7 +927,7 @@ void loop() {
     read_and_send_roboclaw_currents();
     read_and_send_wheel_feedback();
     read_and_send_arm_sensors();
-    read_and_send_battery_voltages();
+    send_strain_gauges();
   }
 
   if (have_command && (millis() - last_command_time > COMMAND_TIMEOUT_MS)) {

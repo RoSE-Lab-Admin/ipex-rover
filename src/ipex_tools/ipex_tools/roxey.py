@@ -10,6 +10,8 @@
   roxey energy [--once | --reset]            live power / energy
   roxey sensors [--window 5]                 live V / I / P of every sensor (sanity checks)
   roxey cal show | drive | arms [--yes]      current sensor zeros: show / re-zero (saved on Teensy)
+  roxey cal strain ARM [--mass KG | --clear] strain gauge tare (empty drum) / known-mass point
+  roxey weigh ARM [--tag TEXT]               regolith mass in the drum (arm at weigh angle, drums stopped)
   roxey home                                 home (calibrate) both arms  -- ARMS MOVE
   roxey stop                                 all stop
 
@@ -615,6 +617,8 @@ def _print_zeros(title, names, zeros):
 
 
 def cmd_cal(args):
+    if args.what == 'strain':
+        return cmd_cal_strain(args)
     rclpy = _init_ros()
     from rclpy.node import Node
     node = Node('roxey_cal')
@@ -630,6 +634,7 @@ def cmd_cal(args):
             if 'ARM' in zeros:
                 _print_zeros('Arm current zeros (sensor V):', CAL_ARM_ORDER, zeros['ARM'])
             print('Nominal 2.50 V. 1 A = 66 mV on the 30 A sensors (drive, drums), 185 mV on 5 A (shoulders).')
+            _print_strain_cal()
             return 0
 
         kind = CAL_KINDS[args.what]
@@ -678,6 +683,176 @@ def cmd_cal(args):
         return 0
     except RuntimeError as e:
         print(f'roxey cal: {e}', file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 1
+    finally:
+        _shutdown(rclpy, node)
+
+
+# ============================================================================
+# strain gauges: cal strain / weigh (conversion on the Pi, see strain.py)
+# ============================================================================
+
+class _StrainLink:
+    """Collect one arm's strain readings, shoulder angle and drum speeds."""
+
+    def __init__(self, rclpy, node, arm):
+        from sensor_msgs.msg import JointState
+        from std_msgs.msg import Float32
+        from ipex_tools import strain
+        self.rclpy, self.node, self.arm = rclpy, node, arm
+        self.pin_v, self.pin_sd = [], []
+        self.angle_deg, self.drums = None, {}
+        topic = f'/rover/{arm}_arm/strain'
+        node.create_subscription(Float32, f'{topic}/pin_voltage',
+                                 lambda m: self.pin_v.append(float(m.data)), 10)
+        node.create_subscription(Float32, f'{topic}/pin_voltage_sd',
+                                 lambda m: self.pin_sd.append(float(m.data)), 10)
+        shoulder, drums = strain.SHOULDER_JOINTS[arm], strain.DRUM_JOINTS[arm]
+
+        def on_joints(msg):
+            pos = dict(zip(msg.name, msg.position))
+            vel = dict(zip(msg.name, msg.velocity)) if msg.velocity else {}
+            if shoulder in pos and math.isfinite(pos[shoulder]):
+                self.angle_deg = math.degrees(pos[shoulder])
+            for j in drums:
+                if j in vel:
+                    self.drums[j] = vel[j]
+        node.create_subscription(JointState, '/joint_states', on_joints, 10)
+
+    def measure(self, seconds):
+        """Collect for `seconds`; returns (10 Hz pin-volt means, mean 100 ms pin sd)."""
+        self.pin_v.clear()
+        self.pin_sd.clear()
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            self.rclpy.spin_once(self.node, timeout_sec=0.05)
+        noise = sum(self.pin_sd) / len(self.pin_sd) if self.pin_sd else math.nan
+        return list(self.pin_v), noise
+
+
+def _strain_reading(arm, link, cal):
+    """One checked reading: (sensor_v, spread_v, noise_v), or raises StrainError."""
+    from ipex_tools import strain
+    s = cal['settings']
+    print(f'Measuring the {arm} arm strain gauge for {s["measure_s"]:g} s -- keep the rover still ...')
+    pin_means, pin_noise = link.measure(s['measure_s'])
+    problems = strain.check_conditions(cal, link.angle_deg, list(link.drums.values()), pin_means)
+    if problems:
+        raise strain.StrainError('reading refused:\n  - ' + '\n  - '.join(problems))
+    mean, spread = strain.mean_sd([strain.to_sensor_v(cal, v) for v in pin_means])
+    return mean, spread, pin_noise * s['divider_ratio']
+
+
+def _print_strain_cal():
+    from ipex_tools import strain
+    cal = strain.load_cal()
+    print(f'\nStrain gauges ({strain.CAL_PATH}):')
+    for arm in strain.ARMS:
+        a = cal['arms'][arm]
+        tare = f'{a["tare_v"]:.4f} V at {a["tare_time"]}' if a['tare_v'] is not None else 'none'
+        slope = (f'{a["slope_v_per_kg"] * 1000:.2f} mV/kg from {len(a["points"])} point(s)'
+                 if a['slope_v_per_kg'] else 'none')
+        print(f'  {arm:<6} tare {tare}; slope {slope}')
+
+
+def cmd_cal_strain(args):
+    from ipex_tools import strain
+    if args.arm not in strain.ARMS:
+        print('roxey cal strain: give the arm: front or rear', file=sys.stderr)
+        return 1
+    cal = strain.load_cal()
+    arm, st = args.arm, cal['settings']
+    if args.clear:
+        strain.clear_points(cal, arm)
+        strain.save_cal(cal)
+        print(f'Cleared the {arm} arm known-mass points and slope (tare kept).')
+        return 0
+
+    if args.mass is None:
+        print(f'Tare the {arm} arm strain gauge (empty reading):')
+        print(f'  - Drum EMPTY (no regolith), arm at {st["weigh_angle_deg"]:g} deg, drums stopped.')
+    else:
+        print(f'Calibration point for the {arm} arm: {args.mass:g} kg')
+        print('  - Tare first (roxey cal strain ARM, no --mass) with the drum empty.')
+        print('  - Then hang the known mass from the drum axle (centered), not swinging.')
+        print(f'  - Arm at {st["weigh_angle_deg"]:g} deg, drums stopped.')
+    if not args.yes and input('Ready? Type y: ').strip().lower() != 'y':
+        print('Cancelled, nothing changed.')
+        return 0
+
+    rclpy = _init_ros()
+    from rclpy.node import Node
+    node = Node('roxey_strain_cal')
+    try:
+        link = _StrainLink(rclpy, node, arm)
+        link.measure(1.0)                       # fill in the arm angle / drum state
+        sensor_v, spread, noise = _strain_reading(arm, link, cal)
+        a = cal['arms'][arm]
+        if args.mass is None:
+            old = a['tare_v']
+            strain.set_tare(cal, arm, sensor_v)
+            strain.save_cal(cal)
+            drift = (f'  (was {old:.4f} V: drift {(sensor_v - old) * 1000:+.1f} mV)'
+                     if old is not None else '')
+            print(f'Tare saved: {sensor_v:.4f} V sensor-side{drift}')
+        else:
+            slope = strain.add_point(cal, arm, args.mass, sensor_v)
+            strain.save_cal(cal)
+            print(f'Point saved: {args.mass:g} kg -> {(sensor_v - a["tare_v"]) * 1000:+.1f} mV')
+            if not slope:
+                print('No usable slope yet (zero change in reading?).')
+            else:
+                print(f'Slope now {slope * 1000:.3f} mV/kg from {len(a["points"])} point(s):')
+                for pt in a['points']:
+                    fit = pt['delta_v'] / slope
+                    print(f'  {pt["mass_kg"]:7.3f} kg  {pt["delta_v"] * 1000:+8.1f} mV  '
+                          f'fit {fit:7.3f} kg  error {fit - pt["mass_kg"]:+.3f} kg')
+                print(f'Resolution ~{abs(spread / slope):.3f} kg (reading spread)')
+        print(f'Spread {spread * 1000:.2f} mV, 100 ms noise {noise * 1000:.2f} mV (sensor-side).')
+        return 0
+    except strain.StrainError as e:
+        print(f'roxey cal strain: {e}', file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 1
+    finally:
+        _shutdown(rclpy, node)
+
+
+def cmd_weigh(args):
+    from ipex_tools import strain
+    cal = strain.load_cal()
+    arm = args.arm
+    a = cal['arms'][arm]
+    if a['tare_v'] is None or not a['slope_v_per_kg']:
+        print(f'roxey weigh: the {arm} arm is not calibrated yet (see roxey cal show).',
+              file=sys.stderr)
+        return 1
+    rclpy = _init_ros()
+    from rclpy.node import Node
+    node = Node('roxey_weigh')
+    try:
+        link = _StrainLink(rclpy, node, arm)
+        link.measure(1.0)
+        sensor_v, spread, noise = _strain_reading(arm, link, cal)
+        kg = strain.to_kg(cal, arm, sensor_v)
+        print(f'\n{arm} arm: {kg:.3f} kg  (+/- {abs(spread / a["slope_v_per_kg"]):.3f} kg reading spread)')
+        print(f'  {sensor_v:.4f} V vs tare {a["tare_v"]:.4f} V (taken {a["tare_time"]}): '
+              f'{(sensor_v - a["tare_v"]) * 1000:+.1f} mV')
+        row = strain.weigh_log_row(cal, arm, sensor_v, kg, link.angle_deg, spread, noise, args.tag)
+        new = not os.path.exists(strain.WEIGH_LOG_PATH)
+        os.makedirs(os.path.dirname(strain.WEIGH_LOG_PATH), exist_ok=True)
+        with open(strain.WEIGH_LOG_PATH, 'a', newline='', encoding='utf-8') as f:
+            w = csv.DictWriter(f, fieldnames=strain.WEIGH_LOG_FIELDS)
+            if new:
+                w.writeheader()
+            w.writerow(row)
+        print(f'Logged to {strain.WEIGH_LOG_PATH}')
+        return 0
+    except strain.StrainError as e:
+        print(f'roxey weigh: {e}', file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         return 1
@@ -758,11 +933,21 @@ def build_parser():
     p.add_argument('--period', type=float, default=0.5, help='screen refresh, s (default 0.5)')
     p.set_defaults(func=cmd_sensors)
 
-    p = sub.add_parser('cal', help='current sensor zeros: show, or re-zero drive / arms')
-    p.add_argument('what', choices=('show', 'drive', 'arms'),
-                   help='show = print zeros in use; drive = CAL_CURRENT; arms = CAL_ARM_CURRENT')
+    p = sub.add_parser('cal', help='sensor calibration: current zeros (show/drive/arms), strain gauges')
+    p.add_argument('what', choices=('show', 'drive', 'arms', 'strain'),
+                   help='show = print zeros / strain cal in use; drive = CAL_CURRENT; '
+                        'arms = CAL_ARM_CURRENT; strain ARM = strain tare, or --mass point')
+    p.add_argument('arm', nargs='?', choices=('front', 'rear'), help='strain only: which arm')
+    p.add_argument('--mass', type=float, default=None, metavar='KG',
+                   help='strain only: add a known-mass point instead of taring')
+    p.add_argument('--clear', action='store_true', help='strain only: delete the known-mass points')
     p.add_argument('--yes', action='store_true', help='skip the "ready?" question')
     p.set_defaults(func=cmd_cal)
+
+    p = sub.add_parser('weigh', help='regolith mass in one drum from its strain gauge')
+    p.add_argument('arm', choices=('front', 'rear'))
+    p.add_argument('--tag', default='', help='label stored in the weigh log')
+    p.set_defaults(func=cmd_weigh)
 
     p = sub.add_parser('home', help='home (calibrate) both arms -- ARMS MOVE')
     p.set_defaults(func=cmd_topic('/ipex/home_arms', 'Homing arms.'))

@@ -97,6 +97,8 @@ Everything goes under `~/roxey_data/` on the Pi:
 |---|---|
 | `runs/primitive_runs.csv` | every primitive ever run, from any interface: params, result, t, E, breakdown |
 | `missions/<time>_<name>/` | `report.yaml` + `steps.csv` per mission, plus `bag/` if recorded |
+| `strain_cal.yaml` | strain gauge divider ratio, weigh angle, checks, and per-arm tare + kg slope (`roxey cal strain`) |
+| `runs/weigh_log.csv` | every `roxey weigh`: kg, volts, tare used, angle, noise |
 | `recordings/<time>_<name>/` | `bag/` + `notes.yaml` (git commit, notes) from `roxey record` / `run --record` |
 
 Bags record the standard set: `/rover/*`, `/ipex/*`, `/joy`, all `/cmd_vel*`, drum and shoulder controller commands, `/joint_states`, odometry, `/tf`, `/rosout`. Add `--all` to `record`, `run`, or `mission` to record every topic instead (bigger files).
@@ -108,5 +110,8 @@ Bags record the standard set: `/rover/*`, `/ipex/*`, `/joy`, all `/cmd_vel*`, dr
 |---|---|
 | `roxey energy` | live power and energy per channel and subsystem (`--once`, `--reset`) |
 | `roxey record NAME [--duration S] [--all] [--notes "..."]` | record a bag (Ctrl+C to stop) |
+| `roxey cal strain front\|rear` | strain gauge tare: drum empty, arm at the weigh angle (0°), drums stopped |
+| `roxey cal strain front\|rear --mass KG` | add a known-mass point (mass hung at the drum axle, tare first); refits kg slope (`--clear` deletes points) |
+| `roxey weigh front\|rear [--tag T]` | regolith mass in the drum (same conditions as the tare); appends to `runs/weigh_log.csv` |
 | `roxey home` | home both arms (**arms move**) |
 | `roxey stop` | all stop |

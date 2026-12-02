@@ -9,6 +9,7 @@
 
   <depend>rclpy</depend>
   <depend>std_msgs</depend>
+  <depend>sensor_msgs</depend>
   <depend>ipex_interfaces</depend>
   <depend>ipex_primitives</depend>
   <exec_depend>ament_index_python</exec_depend>
